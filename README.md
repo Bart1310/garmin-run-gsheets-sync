@@ -138,5 +138,12 @@ GARMIN_PASSWORD=yourpasswords
 SHEET_ID=get from Gsheets URL
 GOOGLE_CREDENTIALS={"type": "service_account","project_id": ...}
 ```
+# Planner workouts to Garmin
+The Hybrid Week Planner can send a run as a structured Garmin workout. It writes one row per run to the
+"Garmin Workouts" tab (Key, Date, Name, Steps, Status, Requested, Garmin ID, Sent, Message) with Status
+"queued" and asks for a sync. `garmin_workouts.py` uploads each queued workout as "Planner · <name>", puts it on
+its date in the Garmin Connect calendar and writes back "sent", the Garmin workout ID and the time. Sending a run
+again replaces the earlier version; Status "delete" removes it. From the calendar the Connect app sends it to the watch.
+
 # Future improvements
 * Add more activities

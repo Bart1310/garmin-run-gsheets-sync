@@ -24,6 +24,9 @@ What it writes
                      only these summary numbers are stored. Every run in the sheet that has an Activity ID
                      is filled in once (the "API Data" column marks it done).
 
+  4. "Garmin Workouts" workouts queued by the planner are uploaded to Garmin Connect and put on
+                     their day in the Garmin calendar (see garmin_workouts.py).
+
 Optional environment variables
   GARMIN_PERSONAL_API_KEY  your Personal API key from Garmin Connect (part 3 is skipped without it)
   API_BACKFILL    at most this many runs get API details per sync (default 150)
@@ -38,6 +41,7 @@ import time
 from datetime import date, datetime, timedelta
 
 from garminconnect import Garmin
+from garmin_workouts import sync_workouts
 from google.oauth2.service_account import Credentials
 import gspread
 from gspread.utils import rowcol_to_a1
@@ -872,7 +876,12 @@ def main():
         print("  Check that the GOOGLE_CREDENTIALS secret is valid, the service account has Editor access, and SHEET_ID is the spreadsheet ID from the sheet URL.")
         return
 
-    # The two parts are independent: a failure in one never blocks the other.
+    # The parts are independent: a failure in one never blocks the others.
+    # Planner workouts go first, so a workout sent from the planner reaches Garmin as soon as possible.
+    try:
+        sync_workouts(garmin, spreadsheet)
+    except Exception as e:
+        print(f"❌ Workout upload failed: {e}")
     try:
         sync_runs(garmin, spreadsheet)
     except Exception as e:
