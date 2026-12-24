@@ -15,8 +15,8 @@ The Hybrid Week Planner writes workouts to the "Garmin Workouts" tab of the Spor
   Status     the planner sets "queued" (send or resend) or "delete"; this script sets
              "sent", "deleted" or "error"
 
-For every queued row the script removes the workout it sent earlier for that run (if any), uploads the
-new one as "Planner · <Name>" and schedules it on Date. The Garmin Connect app then shows it in the
+For every queued row the script uploads the workout as "Planner · <Name>" and schedules it on Date. A run
+sent before is updated in place, so a day it was moved to in Garmin Connect stays (see _send). The Garmin Connect app then shows it in the
 calendar, from where it goes to the watch. Rows in any other status are left alone.
 """
 
@@ -24,7 +24,7 @@ import json
 from datetime import date, datetime
 
 TAB = "Garmin Workouts"
-HEADERS = ["Key", "Date", "Name", "Steps", "Status", "Requested", "Garmin ID", "Sent", "Message"]
+HEADERS = ["Key", "Date", "Name", "Steps", "Status", "Requested", "Garmin ID", "Sent", "Message"]   # + "Scheduled", added by this script
 PREFIX = "Planner · "
 
 STEP_TYPES = {
@@ -183,6 +183,56 @@ def _delete(garmin, wid):
             raise
 
 
+def _schedules(garmin, wid, around):
+    """Calendar entries of one workout in the months around a date: [(schedule id, date), ...]."""
+    out = []
+    d = date.fromisoformat(around)
+    months = {(d.year, d.month)}
+    for delta in (-20, 20):
+        x = date.fromordinal(d.toordinal() + delta)
+        months.add((x.year, x.month))
+    for y, m in sorted(months):
+        try:
+            cal = garmin.get_scheduled_workouts(y, m) or {}
+        except Exception:
+            continue
+        for it in cal.get("calendarItems") or []:
+            if it.get("itemType") == "workout" and str(it.get("workoutId") or "") == str(wid) and it.get("id"):
+                out.append((str(it["id"]), str(it.get("date") or "")[:10]))
+    return out
+
+
+def _send(garmin, name, steps, day, old, scheduled):
+    """Upload or update one workout. Returns (workout id, message).
+
+    A workout sent before is updated in place: it keeps its id and its calendar entry, so a day you moved it
+    to in Garmin Connect stays. Only when the planner itself moved the run (Date differs from the date this
+    script scheduled it on) is the calendar entry moved to the planner's day.
+    """
+    body = build_workout(name, steps)
+    if old:
+        try:
+            garmin.update_workout(old, body)
+        except Exception as e:
+            if "404" not in str(e) and "not found" not in str(e).lower():
+                raise
+            old = ""                              # deleted in Connect: upload it again below
+    if not old:
+        wid = _workout_id(garmin.upload_workout(body))
+        garmin.schedule_workout(wid, day)
+        return wid, f"In your Garmin calendar on {day}"
+    entries = _schedules(garmin, old, day)
+    if not entries:
+        garmin.schedule_workout(old, day)
+        return old, f"Updated, and in your Garmin calendar on {day}"
+    if scheduled and scheduled != day:            # the planner moved this run
+        sid, _ = entries[0]
+        garmin.reschedule_workout(sid, day)
+        return old, f"Updated and moved to {day} in your Garmin calendar"
+    days = sorted({d for _, d in entries})
+    return old, "Updated; still in your Garmin calendar on " + ", ".join(days)
+
+
 def sync_workouts(garmin, spreadsheet, now=None):
     """Upload queued planner workouts and write the outcome back to the row."""
     try:
@@ -193,12 +243,17 @@ def sync_workouts(garmin, spreadsheet, now=None):
     rows = ws.get_all_values()
     if not rows:
         return 0
-    head = rows[0]
-    col = {h: i for i, h in enumerate(head)}
-    missing = [h for h in HEADERS if h not in col]
+    head = list(rows[0])
+    missing = [h for h in HEADERS if h not in head]
     if missing:
         print(f"❌ '{TAB}' is missing columns: {', '.join(missing)}")
         return 0
+    if "Scheduled" not in head:                   # the day this script put the workout on (added Dec 2026)
+        if ws.col_count < len(head) + 1:
+            ws.add_cols(len(head) + 1 - ws.col_count)
+        ws.update_cell(1, len(head) + 1, "Scheduled")
+        head = head + ["Scheduled"]
+    col = {h: i for i, h in enumerate(head)}
 
     def cell(r, h):
         i = col[h]
@@ -215,14 +270,11 @@ def sync_workouts(garmin, spreadsheet, now=None):
         try:
             if status == "delete":
                 _delete(garmin, old)
-                result = {"Status": "deleted", "Garmin ID": "", "Message": "Removed from Garmin Connect"}
+                result = {"Status": "deleted", "Garmin ID": "", "Scheduled": "", "Message": "Removed from Garmin Connect"}
             else:
                 day = _day(cell(r, "Date"))
-                body = build_workout(name, cell(r, "Steps"))
-                _delete(garmin, old)             # a resend replaces the earlier version and its calendar entry
-                wid = _workout_id(garmin.upload_workout(body))
-                garmin.schedule_workout(wid, day)
-                result = {"Status": "sent", "Garmin ID": wid, "Message": f"In your Garmin calendar on {day}"}
+                wid, msg = _send(garmin, name, cell(r, "Steps"), day, old, cell(r, "Scheduled").strip()[:10])
+                result = {"Status": "sent", "Garmin ID": wid, "Scheduled": day, "Message": msg}
             print(f"✅ {name}: {result['Message']}")
         except Exception as e:
             result = {"Status": "error", "Garmin ID": old, "Message": str(e)[:200]}
@@ -234,3 +286,88 @@ def sync_workouts(garmin, spreadsheet, now=None):
     if not done:
         print("ℹ️  No workouts waiting to be sent")
     return done
+
+
+def _find_id(obj):
+    """The first workoutId anywhere in a Garmin response."""
+    if isinstance(obj, dict):
+        if obj.get("workoutId"):
+            return str(obj["workoutId"])
+        obj = list(obj.values())
+    if isinstance(obj, list):
+        for v in obj:
+            if isinstance(v, (dict, list)):
+                f = _find_id(v)
+                if f:
+                    return f
+    return ""
+
+
+def link_runs(garmin, spreadsheet, run_sheet="Garmin Data", days=45):
+    """Fill "Workout ID" on recent runs that followed a planner workout, so the planner can report on them.
+
+    Garmin names such a run after the workout ("... Planner · 7 × 400 m"). The id comes from the activity
+    itself when Garmin gives it; otherwise the workout is matched by name to the planner row whose day is
+    closest to the run (a workout moved to another day in Garmin Connect still matches).
+    """
+    try:
+        data = spreadsheet.worksheet(run_sheet)
+        tab = spreadsheet.worksheet(TAB)
+    except Exception:
+        return 0
+    rows = data.get_all_values()
+    if not rows:
+        return 0
+    head = list(rows[0])
+    if "Workout ID" not in head:
+        if data.col_count < len(head) + 1:
+            data.add_cols(len(head) + 1 - data.col_count)
+        data.update_cell(1, len(head) + 1, "Workout ID")
+        head = head + ["Workout ID"]
+    col = {h: i for i, h in enumerate(head)}
+    need = ("Date", "Activity Name", "Activity ID")
+    if any(h not in col for h in need):
+        return 0
+
+    def cell(r, h):
+        i = col[h]
+        return r[i] if i < len(r) else ""
+
+    sent = []
+    t = tab.get_all_values()
+    if t:
+        tc = {h: i for i, h in enumerate(t[0])}
+        for r in t[1:]:
+            g = lambda h: r[tc[h]] if h in tc and tc[h] < len(r) else ""
+            if g("Garmin ID"):
+                sent.append({"name": PREFIX + g("Name").strip(), "id": g("Garmin ID").strip(),
+                             "day": (g("Scheduled") or g("Date")).strip()[:10]})
+    cutoff = date.fromordinal(date.today().toordinal() - days).isoformat()
+    linked = 0
+    for n, r in enumerate(rows[1:], start=2):
+        name, aid, day = cell(r, "Activity Name"), cell(r, "Activity ID"), cell(r, "Date")[:10]
+        if cell(r, "Workout ID") or not aid or day < cutoff or PREFIX.strip() not in name:
+            continue
+        wid = ""
+        try:
+            linked_w = garmin.get_activity_workouts(aid) or []
+            wid = _find_id(linked_w)
+            if not wid:
+                wname = next(((w.get("workoutName") or "").strip() for w in linked_w if isinstance(w, dict)), "")
+                cands = [s for s in sent if s["name"] == (wname or name[name.index(PREFIX.strip()):].strip())]
+                if cands:
+                    def gap(s):
+                        try:
+                            return abs(date.fromisoformat(s["day"]).toordinal() - date.fromisoformat(day).toordinal())
+                        except ValueError:
+                            return 99
+                    best = min(cands, key=gap)
+                    if gap(best) <= 10:
+                        wid = best["id"]
+        except Exception as e:
+            print(f"  workout link {aid}: {e}")
+        data.update_cell(n, col["Workout ID"] + 1, wid or "-")
+        linked += 1 if wid else 0
+    if linked:
+        print(f"✅ Linked {linked} run(s) to the planner workout they followed")
+    return linked
