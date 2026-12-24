@@ -38,6 +38,7 @@ Optional environment variables
 import os
 import json
 import time
+from bisect import bisect_left
 from datetime import date, datetime, timedelta
 
 from garminconnect import Garmin
@@ -91,6 +92,8 @@ API_RUN_HEADERS = [
     "Best 1K (s)", "Best 5K (s)", "Best 10K (s)", "BB Cost", "Stopped (s)", "Minute Data",
     "API Data",
 ]
+DETAIL_HEADER = "Detail Data"   # the run in 10-second steps, for the planner's run analysis
+DETAIL_STEP_S = 10
 MINUTE_RETRY_DAYS = 30  # runs this recent without per-minute data are fetched again on the next sync
 API_VERSION = "v2"      # rows marked with an older version are fetched again so new columns get filled
 
@@ -569,32 +572,127 @@ def search_index(api, start_date):
 def run_samples(api, activity_id, garmin=None):
     """The run's samples (pace, heart rate, power, ...) through time.
 
-    From the Personal API; when that returns none (it did for every run from 16 Dec 2026), from the normal
-    Garmin Connect login instead, which has the same format.
+    From the normal Garmin Connect login, or else from the Personal API, which has the same format but
+    answers 404 here for runs from 16 Dec 2026.
     """
-    raw = api.get(f"/activity-service/activity/{activity_id}/details")
-    samples = detail_rows(raw)
-    if samples:
-        return samples
-    if raw is None:
-        why = "no data (404)"
-    elif isinstance(raw, dict):
-        why = f"{len(raw.get('activityDetailMetrics') or [])} samples, fields: {', '.join(list(raw)[:12]) or 'none'}"
-    else:
-        why = type(raw).__name__
-    print(f"  ⚠️ {activity_id}: Personal API gave no usable samples ({why})")
-    if garmin is None:
-        return []
-    try:
-        samples = detail_rows(garmin.get_activity_details(activity_id))
-    except Exception as e:  # noqa: BLE001 - the run's other details are still worth saving
-        print(f"  ⚠️ {activity_id}: Garmin Connect samples failed too: {e}")
-        return []
-    print(f"  {activity_id}: {len(samples)} samples from Garmin Connect instead")
+    if garmin is not None:
+        try:
+            samples = detail_rows(garmin.get_activity_details(activity_id))
+            if samples:
+                return samples
+            print(f"  ⚠️ {activity_id}: Garmin Connect gave no samples")
+        except Exception as e:  # noqa: BLE001 - try the other source
+            print(f"  ⚠️ {activity_id}: Garmin Connect samples failed: {e}")
+    samples = detail_rows(api.get(f"/activity-service/activity/{activity_id}/details"))
+    if not samples:
+        print(f"  ⚠️ {activity_id}: no samples from the Personal API either")
     return samples
 
 
-def api_values(api, activity_id, listing=None, garmin=None):
+def detail_data(samples):
+    """The run in steps of DETAIL_STEP_S seconds of timer time, compact JSON for the planner.
+
+    s: seconds per step, q: median seconds between Garmin's own samples (1 = every second), d: decimetres covered in
+    each step, hr / p / c: average heart rate, power and cadence, e: height in metres. The steps run from 0 on the same
+    clock as the laps, so a step can be matched to its lap. A gap of more than 30 s in a series gives null.
+    """
+    pts = [r for r in samples if r.get("sumDuration") is not None]
+    if len(pts) < 5:
+        return ""
+    end = pts[-1]["sumDuration"]
+    n = int(end // DETAIL_STEP_S)
+    if n < 6:
+        return ""
+
+    def series(key, positive=False):
+        return [(r["sumDuration"], r[key]) for r in pts if r.get(key) is not None and (not positive or r[key] > 0)]
+
+    def at(line, times, t):
+        i = bisect_left(times, t)
+        if i == 0:
+            return line[0][1]
+        if i == len(line):
+            return line[-1][1]
+        (t0, v0), (t1, v1) = line[i - 1], line[i]
+        return v1 if t1 <= t0 else v0 + (v1 - v0) * (t - t0) / (t1 - t0)
+
+    def means(key, positive=False):
+        line = series(key, positive)
+        times = [t for t, _ in line]
+        out = []
+        for k in range(n):
+            a, b = k * DETAIL_STEP_S, (k + 1) * DETAIL_STEP_S
+            i, j = bisect_left(times, a), bisect_left(times, b)
+            if j > i:
+                out.append(round(sum(v for _, v in line[i:j]) / (j - i)))
+            elif 0 < i < len(line) and times[i] - times[i - 1] <= 30:
+                out.append(round(at(line, times, (a + b) / 2)))
+            else:
+                out.append(None)
+        return out if any(v is not None for v in out) else None
+
+    dist = series("sumDistance")
+    if len(dist) < 2:
+        return ""
+    if dist[0][0] > 0:
+        dist = [(0, 0)] + dist
+    times = [t for t, _ in dist]
+    cum = [at(dist, times, k * DETAIL_STEP_S) for k in range(n + 1)]
+    gaps = sorted(b["sumDuration"] - a["sumDuration"] for a, b in zip(pts, pts[1:]))
+    out = {"v": 1, "s": DETAIL_STEP_S, "q": round(gaps[len(gaps) // 2], 1),
+           "d": [max(0, round((b - a) * 10)) for a, b in zip(cum, cum[1:])]}
+    for name, key, positive in (("hr", "directHeartRate", False), ("p", "directPower", True),
+                                ("c", "directDoubleCadence", False), ("e", "directElevation", False)):
+        vals = means(key, positive)
+        if vals:
+            out[name] = vals
+    return json.dumps(out, separators=(",", ":"))
+
+
+def sync_detail(spreadsheet, garmin, api, samples_of):
+    """Fill "Detail Data" for every run that lacks it. samples_of holds the samples already fetched in this sync."""
+    try:
+        sheet = spreadsheet.worksheet(RUN_SHEET)
+    except gspread.WorksheetNotFound:
+        sheet = spreadsheet.sheet1
+    header = ensure_headers(sheet, [DETAIL_HEADER])
+    col = {name: i for i, name in enumerate(header)}
+    rows = sheet.get_all_values()[1:]
+    cell = lambda r, name: r[col[name]] if name in col and col[name] < len(r) else ""
+    todo = [(n, cell(r, "Activity ID"), cell(r, "Date")[:10]) for n, r in enumerate(rows, start=2)
+            if cell(r, "Activity ID") and not cell(r, DETAIL_HEADER)]
+    if not todo:
+        return
+    recent = (date.today() - timedelta(days=7)).isoformat()
+    updates, done, failed = [], 0, 0
+    for row_number, activity_id, day in reversed(todo):              # newest first
+        try:
+            samples = samples_of.get(str(activity_id))
+            if samples is None:
+                samples = run_samples(api, activity_id, garmin)
+                time.sleep(0.4)
+            value = detail_data(samples)
+            failed = 0
+        except Exception as e:  # noqa: BLE001 - one bad run never blocks the rest
+            print(f"  ⚠️ {activity_id}: {e}")
+            failed += 1
+            if failed >= 3:                                          # Garmin is refusing: the next sync goes on from here
+                print("  Stopped after 3 failures in a row")
+                break
+            continue
+        if not value and day >= recent:
+            continue                                                 # may still arrive: try again next sync
+        updates.append({"range": rowcol_to_a1(row_number, col[DETAIL_HEADER] + 1), "values": [[value or "none"]]})
+        done += bool(value)
+        if len(updates) >= 20:
+            sheet.batch_update(updates, value_input_option="RAW")
+            updates = []
+    if updates:
+        sheet.batch_update(updates, value_input_option="RAW")
+    print(f"✅ Detail Data: {done} of {len(todo)} run(s) filled")
+
+
+def api_values(api, activity_id, listing=None, garmin=None, samples_of=None):
     """The API_RUN_HEADERS values for one run (status in 'API Data')."""
     out = {name: "" for name in API_RUN_HEADERS}
     if listing:
@@ -618,6 +716,8 @@ def api_values(api, activity_id, listing=None, garmin=None):
     if gas:
         out["GAP (min/km)"] = round(1000 / gas / 60, 2)
     samples = run_samples(api, activity_id, garmin)
+    if samples_of is not None:
+        samples_of[str(activity_id)] = samples
     if samples:
         out["Drift (%)"] = drift_pct(samples, "speed")
         out["Power Drift (%)"] = drift_pct(samples, "directPower")
@@ -663,6 +763,7 @@ def sync_api_details(spreadsheet, garmin=None):
     budget = int(os.environ.get("API_BACKFILL", "150"))
     todo = todo[-budget:]                                # newest first if there are more than the budget
     api, updates, done = PersonalApi(key), [], 0
+    samples_of = {}
     listing = {}
     if todo:
         dates = sorted(cell(rows[n - 2], "Date") for n, _ in todo if cell(rows[n - 2], "Date"))
@@ -672,7 +773,7 @@ def sync_api_details(spreadsheet, garmin=None):
             print(f"  ⚠️ activity list: {e}")
     for row_number, activity_id in todo:
         try:
-            values = api_values(api, activity_id, listing.get(str(activity_id)), garmin)
+            values = api_values(api, activity_id, listing.get(str(activity_id)), garmin, samples_of)
         except requests.HTTPError as e:
             code = e.response.status_code if e.response is not None else "?"
             if code in (401, 403):
@@ -701,6 +802,7 @@ def sync_api_details(spreadsheet, garmin=None):
     if updates:
         sheet.batch_update(updates, value_input_option="RAW")
     print(f"✅ Personal API: details for {done} run(s)" + (f", {len(todo) - done} left for the next sync" if done < len(todo) else ""))
+    sync_detail(spreadsheet, garmin, api, samples_of)
 
 
 # --------------------------------------------------------------------------
