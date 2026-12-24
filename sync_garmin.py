@@ -91,6 +91,7 @@ API_RUN_HEADERS = [
     "Best 1K (s)", "Best 5K (s)", "Best 10K (s)", "BB Cost", "Stopped (s)", "Minute Data",
     "API Data",
 ]
+MINUTE_RETRY_DAYS = 30  # runs this recent without per-minute data are fetched again on the next sync
 API_VERSION = "v2"      # rows marked with an older version are fetched again so new columns get filled
 
 DAILY_HEADERS = [
@@ -565,7 +566,35 @@ def search_index(api, start_date):
         start += 100
 
 
-def api_values(api, activity_id, listing=None):
+def run_samples(api, activity_id, garmin=None):
+    """The run's samples (pace, heart rate, power, ...) through time.
+
+    From the Personal API; when that returns none (it did for every run from 16 Dec 2026), from the normal
+    Garmin Connect login instead, which has the same format.
+    """
+    raw = api.get(f"/activity-service/activity/{activity_id}/details")
+    samples = detail_rows(raw)
+    if samples:
+        return samples
+    if raw is None:
+        why = "no data (404)"
+    elif isinstance(raw, dict):
+        why = f"{len(raw.get('activityDetailMetrics') or [])} samples, fields: {', '.join(list(raw)[:12]) or 'none'}"
+    else:
+        why = type(raw).__name__
+    print(f"  ⚠️ {activity_id}: Personal API gave no usable samples ({why})")
+    if garmin is None:
+        return []
+    try:
+        samples = detail_rows(garmin.get_activity_details(activity_id))
+    except Exception as e:  # noqa: BLE001 - the run's other details are still worth saving
+        print(f"  ⚠️ {activity_id}: Garmin Connect samples failed too: {e}")
+        return []
+    print(f"  {activity_id}: {len(samples)} samples from Garmin Connect instead")
+    return samples
+
+
+def api_values(api, activity_id, listing=None, garmin=None):
     """The API_RUN_HEADERS values for one run (status in 'API Data')."""
     out = {name: "" for name in API_RUN_HEADERS}
     if listing:
@@ -588,7 +617,7 @@ def api_values(api, activity_id, listing=None):
         out["Feel"] = FEEL_WORDS.get(int(round(feel / 25) * 25), "")
     if gas:
         out["GAP (min/km)"] = round(1000 / gas / 60, 2)
-    samples = detail_rows(api.get(f"/activity-service/activity/{activity_id}/details"))
+    samples = run_samples(api, activity_id, garmin)
     if samples:
         out["Drift (%)"] = drift_pct(samples, "speed")
         out["Power Drift (%)"] = drift_pct(samples, "directPower")
@@ -606,7 +635,7 @@ def api_values(api, activity_id, listing=None):
     return out
 
 
-def sync_api_details(spreadsheet):
+def sync_api_details(spreadsheet, garmin=None):
     """Fill the API columns for every run in the sheet that has an Activity ID and isn't done yet."""
     key = os.environ.get("GARMIN_PERSONAL_API_KEY", "").strip()
     if not key:
@@ -622,8 +651,12 @@ def sync_api_details(spreadsheet):
     rows = sheet.get_all_values()[1:]
     cell = lambda r, name: r[col[name]] if col.get(name) is not None and col[name] < len(r) else ""
     # new runs, and runs fetched by an older version of this script (so the newer columns get filled too)
+    # recent runs that were fetched without per-minute data are tried again
+    since = (date.today() - timedelta(days=MINUTE_RETRY_DAYS)).isoformat()
+    retry = {n for n, r in enumerate(rows, start=2)
+             if cell(r, "API Data") == API_VERSION and not cell(r, "Minute Data") and cell(r, "Date")[:10] >= since}
     todo = [(n, cell(r, "Activity ID")) for n, r in enumerate(rows, start=2)
-            if cell(r, "Activity ID") and cell(r, "API Data") not in (API_VERSION, "none")]
+            if cell(r, "Activity ID") and (n in retry or cell(r, "API Data") not in (API_VERSION, "none"))]
     no_id = sum(1 for r in rows if cell(r, "Date") and not cell(r, "Activity ID"))
     if no_id:
         print(f"  {no_id} run(s) have no Activity ID and are skipped")
@@ -639,7 +672,7 @@ def sync_api_details(spreadsheet):
             print(f"  ⚠️ activity list: {e}")
     for row_number, activity_id in todo:
         try:
-            values = api_values(api, activity_id, listing.get(str(activity_id)))
+            values = api_values(api, activity_id, listing.get(str(activity_id)), garmin)
         except requests.HTTPError as e:
             code = e.response.status_code if e.response is not None else "?"
             if code in (401, 403):
@@ -652,6 +685,8 @@ def sync_api_details(spreadsheet):
             print(f"  ⚠️ {activity_id}: {e}")
             values = {name: "" for name in API_RUN_HEADERS}
             values["API Data"] = "error"
+        if row_number in retry and not values.get("Minute Data"):
+            continue                                    # still nothing new: keep what the sheet has
         line = [values.get(name, "") for name in API_RUN_HEADERS]
         first = col[API_RUN_HEADERS[0]] + 1
         if all(col[API_RUN_HEADERS[k]] == col[API_RUN_HEADERS[0]] + k for k in range(len(API_RUN_HEADERS))):
@@ -887,7 +922,7 @@ def main():
     except Exception as e:
         print(f"❌ Run sync failed: {e}")
     try:
-        sync_api_details(spreadsheet)
+        sync_api_details(spreadsheet, garmin)
     except Exception as e:
         print(f"❌ Personal API details failed: {e}")
     try:
