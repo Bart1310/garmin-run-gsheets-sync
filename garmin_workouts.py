@@ -346,11 +346,15 @@ def link_runs(garmin, spreadsheet, run_sheet="Garmin Data", days=45):
     linked = 0
     for n, r in enumerate(rows[1:], start=2):
         name, aid, day = cell(r, "Activity Name"), cell(r, "Activity ID"), cell(r, "Date")[:10]
-        if cell(r, "Workout ID") or not aid or day < cutoff or PREFIX.strip() not in name:
+        if cell(r, "Workout ID") not in ("", "-") or not aid or day < cutoff or PREFIX.strip() not in name:
             continue
         wid = ""
         try:
-            linked_w = garmin.get_activity_workouts(aid) or []
+            try:
+                linked_w = garmin.get_activity_workouts(aid) or []
+            except Exception as e:                # still try to match by name below
+                print(f"  workout link {aid}: {e}")
+                linked_w = []
             wid = _find_id(linked_w)
             if not wid:
                 wname = next(((w.get("workoutName") or "").strip() for w in linked_w if isinstance(w, dict)), "")
@@ -366,7 +370,8 @@ def link_runs(garmin, spreadsheet, run_sheet="Garmin Data", days=45):
                         wid = best["id"]
         except Exception as e:
             print(f"  workout link {aid}: {e}")
-        data.update_cell(n, col["Workout ID"] + 1, wid or "-")
+        if (wid or "-") != cell(r, "Workout ID"):
+            data.update_cell(n, col["Workout ID"] + 1, wid or "-")
         linked += 1 if wid else 0
     if linked:
         print(f"✅ Linked {linked} run(s) to the planner workout they followed")
