@@ -42,7 +42,7 @@ from bisect import bisect_left
 from datetime import date, datetime, timedelta
 
 from garminconnect import Garmin
-from garmin_workouts import sync_workouts
+from garmin_workouts import sync_workouts, link_runs
 from google.oauth2.service_account import Credentials
 import gspread
 from gspread.utils import rowcol_to_a1
@@ -217,6 +217,10 @@ def get_laps_json(garmin, activity_id):
                 "cadence": round(lap['averageRunCadence']) if lap.get('averageRunCadence') else None,
                 "power": round(lap['averagePower']) if lap.get('averagePower') else None,
             })
+            # laps of a structured workout: the workout step this lap belongs to (used by the planner's workout report)
+            for key, name in (('wktStepIndex', 'step'), ('intensityType', 'intensity')):
+                if lap.get(key) is not None:
+                    lap_list[-1][name] = lap[key]
         return json.dumps(lap_list)
     except Exception as e:
         print(f"  ⚠️ Could not fetch laps for activity {activity_id}: {e}")
@@ -1023,6 +1027,10 @@ def main():
         sync_runs(garmin, spreadsheet)
     except Exception as e:
         print(f"❌ Run sync failed: {e}")
+    try:
+        link_runs(garmin, spreadsheet)
+    except Exception as e:
+        print(f"❌ Linking runs to planner workouts failed: {e}")
     try:
         sync_api_details(spreadsheet, garmin)
     except Exception as e:
