@@ -27,6 +27,8 @@ What it writes
   4. "Garmin Workouts" workouts queued by the planner are uploaded to Garmin Connect and put on
                      their day in the Garmin calendar (see garmin_workouts.py).
 
+  5. "Race weather"  the hourly wind and temperature forecast for races in the next 15 days (see race_weather.py).
+
 Optional environment variables
   GARMIN_PERSONAL_API_KEY  your Personal API key from Garmin Connect (part 3 is skipped without it)
   API_BACKFILL    at most this many runs get API details per sync (default 150)
@@ -43,6 +45,7 @@ from datetime import date, datetime, timedelta
 
 from garminconnect import Garmin
 from garmin_workouts import sync_workouts, link_runs
+from race_weather import sync_race_weather
 from google.oauth2.service_account import Credentials
 import gspread
 from gspread.utils import rowcol_to_a1
@@ -1039,6 +1042,10 @@ def main():
         sync_daily(garmin, spreadsheet)
     except Exception as e:
         print(f"❌ Daily metrics sync failed: {e}")
+    try:
+        sync_race_weather(spreadsheet)
+    except Exception as e:
+        print(f"❌ Race weather failed: {e}")
 
     print(f"\nDone at {datetime.now().isoformat(timespec='seconds')}")
 
